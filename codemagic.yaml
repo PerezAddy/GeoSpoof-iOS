@@ -1,0 +1,41 @@
+workflows:
+  ios-geospoof:
+    name: Build GeoSpoof IPA
+    instance_type: mac_mini_m2
+    max_build_duration: 30
+    environment:
+      xcode: latest
+      vars:
+        XCODE_PROJECT: "GeoSpoof.xcodeproj"
+        XCODE_SCHEME: "GeoSpoof"
+    scripts:
+      - name: Instalar herramientas y compilar idevice Rust
+        script: |
+          brew install xcodegen
+          rustup target add aarch64-apple-ios
+          git clone --depth 1 https://github.com/jkcoxson/idevice.git /tmp/idevice
+          cd /tmp/idevice/ffi
+          cargo build --release --target aarch64-apple-ios
+          mkdir -p "$CM_BUILD_DIR/Vendor/IDevice.xcframework/ios-arm64/Headers"
+          cp /tmp/idevice/ffi/target/aarch64-apple-ios/release/libidevice_ffi.a "$CM_BUILD_DIR/Vendor/IDevice.xcframework/ios-arm64/"
+          cp /tmp/idevice/ffi/include/*.h "$CM_BUILD_DIR/Vendor/IDevice.xcframework/ios-arm64/Headers/"
+      - name: Generar proyecto Xcode y compilar .ipa sin firma
+        script: |
+          cd "$CM_BUILD_DIR"
+          xcodegen generate
+          xcodebuild -project "$XCODE_PROJECT" \
+            -scheme "$XCODE_SCHEME" \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build/DerivedData \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGN_ENTITLEMENTS="" \
+            build
+          mkdir -p build/Payload
+          cp -R build/DerivedData/Build/Products/Release-iphoneos/GeoSpoof.app build/Payload/
+          cd build && zip -qr GeoSpoof.ipa Payload
+    artifacts:
+      - build/GeoSpoof.ipa
