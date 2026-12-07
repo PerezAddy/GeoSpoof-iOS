@@ -28,7 +28,7 @@ final class NetworkTunnelMonitor: ObservableObject {
     /// Callback opcional para que el motor reaccione a cambios de ruta.
     var onPathChange: (() -> Void)?
 
-    static let cellularBannerText = "Apaga Datos Móviles por 3 segundos para que conecte el túnel y vuelve a encenderlos"
+    nonisolated static let cellularBannerText = "Apaga Datos Móviles por 3 segundos para que conecte el túnel y vuelve a encenderlos"
 
     private let monitor = NWPathMonitor()
     private let monitorQueue = DispatchQueue(label: "geospoof.network.path")

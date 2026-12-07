@@ -196,7 +196,7 @@ final class PairingManager: ObservableObject {
         var handle: OpaquePointer?
         let error = data.withUnsafeBytes { buffer -> UnsafeMutablePointer<IdeviceFfiError>? in
             let base = buffer.bindMemory(to: UInt8.self).baseAddress
-            return // numericCast: funciona tanto si cbindgen emite uintptr_t (UInt) como size_t (Int).
+            // numericCast: funciona tanto si cbindgen emite uintptr_t (UInt) como size_t (Int).
             return rp_pairing_file_from_bytes(base, numericCast(buffer.count), &handle)
         }
         if let error {
