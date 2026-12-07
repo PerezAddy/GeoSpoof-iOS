@@ -1,0 +1,172 @@
+name: Build GeoSpoof IPA
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      idevice_ref:
+        description: "Rama, tag o commit de jkcoxson/idevice a compilar"
+        required: false
+        default: "master"
+
+env:
+  IDEVICE_REPO: https://github.com/jkcoxson/idevice.git
+  IDEVICE_REF: ${{ github.event.inputs.idevice_ref || 'master' }}
+  IPHONEOS_DEPLOYMENT_TARGET: "17.0"
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: Compilar idevice + GeoSpoof.ipa
+    runs-on: macos-latest
+    timeout-minutes: 90
+
+    steps:
+      - name: Checkout GeoSpoof
+        uses: actions/checkout@v4
+
+      - name: Versiones de herramientas
+        run: |
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-path
+          sw_vers
+
+      - name: Instalar Rust + target aarch64-apple-ios
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios
+
+      - name: Clonar jkcoxson/idevice (${{ env.IDEVICE_REF }})
+        run: |
+          set -euo pipefail
+          git init idevice
+          cd idevice
+          git remote add origin "$IDEVICE_REPO"
+          git fetch --depth 1 origin "$IDEVICE_REF"
+          git checkout --detach FETCH_HEAD
+          git submodule update --init --recursive --depth 1 || echo "Sin submódulos (o no necesarios)"
+          echo "IDEVICE_SHA=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
+          git log -1 --oneline
+
+      - name: Caché de Cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            idevice/target
+          key: cargo-ios-${{ runner.os }}-${{ env.IDEVICE_SHA }}
+          restore-keys: |
+            cargo-ios-${{ runner.os }}-
+
+      - name: Compilar libidevice_ffi.a (aarch64-apple-ios)
+        working-directory: idevice/ffi
+        run: |
+          set -euo pipefail
+          export BINDGEN_EXTRA_CLANG_ARGS="--sysroot=$(xcrun --sdk iphoneos --show-sdk-path)"
+          export SDKROOT="$(xcrun --sdk iphoneos --show-sdk-path)"
+          cargo build --release --target aarch64-apple-ios
+          ls -la ../target/aarch64-apple-ios/release/ | grep -i idevice || true
+
+      - name: Empaquetar IDevice.xcframework (lib estática + idevice.h + module.modulemap)
+        run: |
+          set -euo pipefail
+          LIB="idevice/target/aarch64-apple-ios/release/libidevice_ffi.a"
+          test -f "$LIB" || { echo "::error::No se encontró $LIB"; exit 1; }
+
+          # build.rs genera ffi/idevice.h (cbindgen) y lo copia a cpp/include/idevice.h
+          HEADER=""
+          for candidate in idevice/ffi/idevice.h idevice/cpp/include/idevice.h; do
+            if [ -f "$candidate" ]; then HEADER="$candidate"; break; fi
+          done
+          if [ -z "$HEADER" ]; then
+            HEADER="$(find idevice -name idevice.h -not -path '*/target/*' | head -n 1)"
+          fi
+          test -n "$HEADER" || { echo "::error::No se encontró idevice.h"; exit 1; }
+          echo "Usando header: $HEADER"
+
+          # Verifica que las funciones que usa GeoSpoof existan en esta versión de idevice.
+          for sym in rp_pairing_file_read rp_pairing_file_from_bytes rp_pairing_file_write rp_pairing_file_free \
+                     tunnel_create_rppairing remote_server_connect_rsd remote_server_free \
+                     location_simulation_new location_simulation_set location_simulation_clear location_simulation_free \
+                     adapter_free rsd_handshake_free idevice_error_free; do
+            grep -q "$sym" "$HEADER" || { echo "::error::El header no declara $sym (¿cambió la API de idevice?)"; exit 1; }
+          done
+
+          rm -rf build-ffi Vendor/IDevice.xcframework
+          mkdir -p build-ffi/include Vendor
+          cp "$HEADER" build-ffi/include/idevice.h
+          cat > build-ffi/include/module.modulemap <<'EOF'
+          module IDevice {
+              header "idevice.h"
+              export *
+          }
+          EOF
+          cat build-ffi/include/module.modulemap
+
+          xcodebuild -create-xcframework \
+            -library "$LIB" -headers build-ffi/include \
+            -output Vendor/IDevice.xcframework
+          find Vendor/IDevice.xcframework -maxdepth 3
+
+      - name: Instalar XcodeGen
+        run: brew install xcodegen
+
+      - name: Generar GeoSpoof.xcodeproj
+        run: xcodegen generate --spec project.yml
+
+      - name: Compilar GeoSpoof (sin firma)
+        run: |
+          set -uo pipefail
+          mkdir -p build
+          xcodebuild \
+            -project GeoSpoof.xcodeproj \
+            -scheme GeoSpoof \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build/DerivedData \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGN_ENTITLEMENTS="" \
+            build > build/xcodebuild.log 2>&1
+          STATUS=$?
+          grep -E "error:|BUILD (SUCCEEDED|FAILED)" build/xcodebuild.log || true
+          if [ $STATUS -ne 0 ]; then
+            echo "::error::xcodebuild falló (código $STATUS). Últimas líneas:"
+            tail -n 120 build/xcodebuild.log
+            exit $STATUS
+          fi
+
+      - name: Empaquetar GeoSpoof.ipa
+        run: |
+          set -euo pipefail
+          APP="build/DerivedData/Build/Products/Release-iphoneos/GeoSpoof.app"
+          test -d "$APP" || { echo "::error::No existe $APP"; exit 1; }
+          rm -rf Payload GeoSpoof.ipa
+          mkdir Payload
+          cp -R "$APP" Payload/
+          # Limpia firmas residuales para que SideStore/AltStore firmen desde cero.
+          rm -rf Payload/GeoSpoof.app/_CodeSignature
+          zip -qry GeoSpoof.ipa Payload
+          ls -lh GeoSpoof.ipa
+
+      - name: Subir artifact GeoSpoof.ipa
+        uses: actions/upload-artifact@v4
+        with:
+          name: GeoSpoof-ipa
+          path: GeoSpoof.ipa
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Subir log de compilación (si falla)
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: xcodebuild-log
+          path: build/xcodebuild.log
+          if-no-files-found: ignore

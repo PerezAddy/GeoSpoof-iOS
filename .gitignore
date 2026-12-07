@@ -1,0 +1,18 @@
+# Generado por XcodeGen
+GeoSpoof.xcodeproj/
+GeoSpoof/Info.plist
+
+# Generado por el CI
+Vendor/IDevice.xcframework/
+build/
+build-ffi/
+idevice/
+Payload/
+*.ipa
+
+# Xcode / macOS
+DerivedData/
+xcuserdata/
+*.xcuserstate
+.DS_Store
+.swiftpm/
